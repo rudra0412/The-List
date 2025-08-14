@@ -1,12 +1,16 @@
 package models
 
-import "github.com/google/uuid"
+import (
+	"github.com/google/uuid"
+	"time"
+)
 
 type User struct {
-	ID       string `gorm:"type:char(36);primary_key" json:"id"`
-	Name     string `json:"name"`
-	Email    string `gorm:"unique" json:"email"`
-	Password string `json:"password"`
+	ID        string    `firestore:"id,omitempty" json:"id"`
+	Name      string    `firestore:"name" json:"name"`
+	Email     string    `firestore:"email" json:"email"`
+	Password  string    `firestore:"password,omitempty" json:"-"` // hashed; never return
+	CreatedAt time.Time `firestore:"created_at" json:"created_at"`
 }
 
 func NewUser(name, email, hashedPassword string) User {

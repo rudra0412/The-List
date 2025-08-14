@@ -4,13 +4,13 @@ import (
 	"time"
 )
 
-type Item struct {
-	ID            string    `gorm:"type:char(36);primaryKey" json:"id"`
-	Name          string    `json:"name"`
-	Quantity      int       `json:"quantity"`
-	IsBought      bool      `json:"is_bought"`
-	DateAdded     time.Time `json:"date_added"`
-	DateOrdered   time.Time `json:"date_ordered"`
-	AddedByUserID string    `json:"added_by_user_id"`
-	GroupID       string    `json:"group_id"`
+type GroceryItem struct {
+	ID            string     `firestore:"id,omitempty" json:"id"`
+	Name          string     `firestore:"name" json:"name"`
+	Quantity      int        `firestore:"quantity" json:"quantity"`
+	Unit          string     `firestore:"unit" json:"unit"`
+	Status        string     `firestore:"status" json:"status"` // "pending" | "ordered" | "bought"
+	DateAdded     time.Time  `firestore:"date_added" json:"date_added"`
+	DateOrdered   *time.Time `firestore:"date_ordered,omitempty" json:"date_ordered,omitempty"`
+	AddedByUserID string     `firestore:"added_by_userId" json:"added_by_userId"`
 }

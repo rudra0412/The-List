@@ -1,14 +1,24 @@
 package controllers
 
 import (
-	"TheList/database"
+	firebaseapp "TheList/firebase"
 	"TheList/models"
+	"cloud.google.com/go/firestore"
+	"context"
+	"errors"
+	"github.com/google/uuid"
+	"google.golang.org/api/iterator"
+	"log"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	_ "github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
+
+const usersCol = "users"
 
 type RegisterInput struct {
 	Name     string `json:"name" binding:"required"`
@@ -25,24 +35,47 @@ type RegisterInput struct {
 // @Param user body RegisterInput true "User registration input"
 // @Success 201 {object} models.User
 // @Failure 400 {object} map[string]string
+// @Failure 409 {object} map[string]string "Email already registered"
 // @Failure 500 {object} map[string]string
 // @Router /users/register [post]
 func RegisterUser(c *gin.Context) {
-	var input RegisterInput
-	if err := c.ShouldBindJSON(&input); err != nil {
+	var in RegisterInput
+	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	email := strings.ToLower(strings.TrimSpace(in.Email))
 
-	hashedPassword, _ := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
-	user := models.NewUser(input.Name, input.Email, string(hashedPassword))
+	db := firebaseapp.Client()
+	ctx := context.Background()
 
-	if err := database.DB.Create(&user).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	// ensure unique email
+	exists, err := emailExists(ctx, db, email)
+	if err != nil {
+		log.Println("emailExists:", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
+		return
+	}
+	if exists {
+		c.JSON(http.StatusConflict, gin.H{"error": "email already registered"})
 		return
 	}
 
-	c.JSON(http.StatusCreated, gin.H{"user": user})
+	hash, _ := bcrypt.GenerateFromPassword([]byte(in.Password), bcrypt.DefaultCost)
+	u := models.User{
+		ID:        uuid.New().String(),
+		Name:      in.Name,
+		Email:     email,
+		Password:  string(hash),
+		CreatedAt: time.Now(),
+	}
+
+	if _, err := db.Collection(usersCol).Doc(u.ID).Set(ctx, u); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create user"})
+		return
+	}
+	u.Password = ""
+	c.JSON(http.StatusCreated, u)
 }
 
 type LoginInput struct {
@@ -62,24 +95,28 @@ type LoginInput struct {
 // @Failure 401 {object} map[string]string
 // @Router /users/login [post]
 func LoginUser(c *gin.Context) {
-	var input LoginInput
-	if err := c.ShouldBindJSON(&input); err != nil {
+	var in LoginInput
+	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	var user models.User
-	if err := database.DB.Where("email = ?", input.Email).First(&user).Error; err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid EmailId"})
+	email := strings.ToLower(strings.TrimSpace(in.Email))
+
+	db := firebaseapp.Client()
+	ctx := context.Background()
+
+	//var u models.User
+	u, err := getUserByEmail(ctx, db, email)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
 	}
-
-	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(input.Password)); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid Password"})
+	if err := bcrypt.CompareHashAndPassword([]byte(u.Password), []byte(in.Password)); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{"user": user})
-
+	u.Password = ""
+	c.JSON(http.StatusOK, u)
 }
 
 // GetUserById godoc
@@ -93,12 +130,21 @@ func LoginUser(c *gin.Context) {
 // @Router /users/{id} [get]
 func GetUserById(c *gin.Context) {
 	id := c.Param("id")
-	var user models.User
-	if err := database.DB.First(&user, "id = ?", id).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
+	db := firebaseapp.Client()
+	ctx := context.Background()
+
+	doc, err := db.Collection(usersCol).Doc(id).Get(ctx)
+	if err != nil || !doc.Exists() {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 		return
 	}
-	c.JSON(http.StatusOK, user)
+	var u models.User
+	if err := doc.DataTo(&u); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "decode error"})
+		return
+	}
+	u.Password = ""
+	c.JSON(http.StatusOK, u)
 }
 
 // GetUserByEmailQuery godoc
@@ -111,11 +157,43 @@ func GetUserById(c *gin.Context) {
 // @Failure 404 {object} map[string]string
 // @Router /users/email [get]
 func GetUserByEmailQuery(c *gin.Context) {
-	email := c.Query("email")
-	var user models.User
-	if err := database.DB.Where("email = ?", email).First(&user).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
+	email := strings.ToLower(strings.TrimSpace(c.Query("email")))
+	if email == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "email is required"})
 		return
 	}
-	c.JSON(http.StatusOK, user)
+	db := firebaseapp.Client()
+	ctx := context.Background()
+
+	u, err := getUserByEmail(ctx, db, email)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
+		return
+	}
+	u.Password = ""
+	c.JSON(http.StatusOK, u)
+}
+
+func emailExists(ctx context.Context, db *firestore.Client, email string) (bool, error) {
+	iter := db.Collection(usersCol).Where("email", "==", email).Limit(1).Documents(ctx)
+	defer iter.Stop()
+	_, err := iter.Next()
+	if errors.Is(err, iterator.Done) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func getUserByEmail(ctx context.Context, db *firestore.Client, email string) (models.User, error) {
+	var u models.User
+	iter := db.Collection(usersCol).Where("email", "==", email).Limit(1).Documents(ctx)
+	defer iter.Stop()
+	doc, err := iter.Next()
+	if err != nil {
+		return u, err
+	}
+	if err := doc.DataTo(&u); err != nil {
+		return u, err
+	}
+	return u, nil
 }

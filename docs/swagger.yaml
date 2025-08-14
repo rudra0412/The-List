@@ -25,13 +25,13 @@ definitions:
     type: object
   models.User:
     properties:
+      created_at:
+        type: string
       email:
         type: string
       id:
         type: string
       name:
-        type: string
-      password:
         type: string
     type: object
 host: localhost:8080
